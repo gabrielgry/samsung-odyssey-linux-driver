@@ -44,6 +44,8 @@ struct samsung_galaxybook {
 	bool has_kbd_backlight;
 	bool has_block_recording;
 	bool has_performance_mode;
+	bool odyssey_beast;	/* Odyssey: GAME protocol (Beast Mode on/off) */
+	struct device *ppdev;	/* class device do platform_profile */
 
 	struct led_classdev kbd_backlight;
 	struct work_struct kbd_backlight_hotkey_work;
@@ -185,6 +187,23 @@ static const guid_t performance_mode_guid =
 #define GB_PERFORMANCE_MODE_IGNORE1         0x14
 #define GB_PERFORMANCE_MODE_IGNORE2         0xc
 
+/*
+ * Samsung Odyssey "GAME" protocol (Beast Mode).
+ *
+ * The Odyssey (e.g. NP850XBD) shares the SCAI ACPI device (SAM0426) with
+ * the Galaxy Book, but its performance mode is a simple on/off switch
+ * driven by a different GUID: there is no mode list and no per-mode
+ * values. SUBN 1 enables Beast Mode, SUBN 2 disables it and SUBN 3 reads
+ * the state back in IOB0.
+ */
+/* guid cb923a9e-87e4-407a-a84e-94d993edaacc */
+static const guid_t odyssey_beast_guid =
+	GUID_INIT(0xcb923a9e, 0x87e4, 0x407a, 0xa8, 0x4e, 0x94, 0xd9, 0x93, 0xed, 0xaa, 0xcc);
+#define ODYSSEY_FNCN_BEAST		0x50
+#define ODYSSEY_SUBN_BEAST_ON		0x01
+#define ODYSSEY_SUBN_BEAST_OFF		0x02
+#define ODYSSEY_SUBN_BEAST_GET		0x03
+
 #define GB_ACPI_METHOD_ENABLE            "SDLS"
 #define GB_ACPI_METHOD_ENABLE_ON         1
 #define GB_ACPI_METHOD_ENABLE_OFF        0
@@ -200,6 +219,8 @@ static const guid_t performance_mode_guid =
 #define GB_ACPI_NOTIFY_HOTKEY_KBD_BACKLIGHT     0x7d
 #define GB_ACPI_NOTIFY_HOTKEY_MICMUTE           0x6e
 #define GB_ACPI_NOTIFY_HOTKEY_CAMERA            0x6f
+/* Odyssey Beast Mode hotkey (Fn+F11) */
+#define GB_ACPI_NOTIFY_ODYSSEY_BEAST            0x56
 
 #define GB_KEY_KBD_BACKLIGHT_KEYDOWN    0x2c
 #define GB_KEY_KBD_BACKLIGHT_KEYUP      0xac
@@ -593,6 +614,41 @@ static int performance_mode_acpi_set(struct samsung_galaxybook *galaxybook,
 				      &buf, GB_SAWB_LEN_PERFORMANCE_MODE);
 }
 
+/* Odyssey: Beast Mode on/off (GAME protocol, GUID cb923a9e) */
+static int odyssey_beast_acpi_get(struct samsung_galaxybook *galaxybook, bool *beast)
+{
+	struct sawb buf = {};
+	int err;
+
+	buf.safn = GB_SAFN;
+	buf.sasb = GB_SASB_PERFORMANCE_MODE;
+	export_guid(buf.caid, &odyssey_beast_guid);
+	buf.fncn = ODYSSEY_FNCN_BEAST;
+	buf.subn = ODYSSEY_SUBN_BEAST_GET;
+
+	err = galaxybook_acpi_method(galaxybook, GB_ACPI_METHOD_PERFORMANCE_MODE,
+				     &buf, GB_SAWB_LEN_PERFORMANCE_MODE);
+	if (err)
+		return err;
+
+	*beast = buf.iob0 == 1;
+	return 0;
+}
+
+static int odyssey_beast_acpi_set(struct samsung_galaxybook *galaxybook, bool beast)
+{
+	struct sawb buf = {};
+
+	buf.safn = GB_SAFN;
+	buf.sasb = GB_SASB_PERFORMANCE_MODE;
+	export_guid(buf.caid, &odyssey_beast_guid);
+	buf.fncn = ODYSSEY_FNCN_BEAST;
+	buf.subn = beast ? ODYSSEY_SUBN_BEAST_ON : ODYSSEY_SUBN_BEAST_OFF;
+
+	return galaxybook_acpi_method(galaxybook, GB_ACPI_METHOD_PERFORMANCE_MODE,
+				      &buf, GB_SAWB_LEN_PERFORMANCE_MODE);
+}
+
 static int get_performance_mode_profile(struct samsung_galaxybook *galaxybook,
 					const u8 performance_mode,
 					enum platform_profile_option *profile)
@@ -630,7 +686,17 @@ static int galaxybook_platform_profile_get(struct device *dev,
 {
 	struct samsung_galaxybook *galaxybook = dev_get_drvdata(dev);
 	u8 performance_mode;
+	bool beast;
 	int err;
+
+	if (galaxybook->odyssey_beast) {
+		err = odyssey_beast_acpi_get(galaxybook, &beast);
+		if (err)
+			return err;
+		*profile = beast ? PLATFORM_PROFILE_PERFORMANCE :
+				   PLATFORM_PROFILE_BALANCED;
+		return 0;
+	}
 
 	err = performance_mode_acpi_get(galaxybook, &performance_mode);
 	if (err)
@@ -644,6 +710,10 @@ static int galaxybook_platform_profile_set(struct device *dev,
 {
 	struct samsung_galaxybook *galaxybook = dev_get_drvdata(dev);
 
+	if (galaxybook->odyssey_beast)
+		return odyssey_beast_acpi_set(galaxybook,
+					     profile == PLATFORM_PROFILE_PERFORMANCE);
+
 	return performance_mode_acpi_set(galaxybook,
 					 galaxybook->profile_performance_modes[profile]);
 }
@@ -651,6 +721,16 @@ static int galaxybook_platform_profile_set(struct device *dev,
 static int galaxybook_platform_profile_probe(void *drvdata, unsigned long *choices)
 {
 	struct samsung_galaxybook *galaxybook = drvdata;
+
+	if (galaxybook->odyssey_beast) {
+		/* Odyssey: performance = Beast on, balanced/low-power = off */
+		set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
+		set_bit(PLATFORM_PROFILE_BALANCED, choices);
+		set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+		return 0;
+	}
+
+	{
 	u8 *perfmodes = galaxybook->profile_performance_modes;
 	enum platform_profile_option profile;
 	struct sawb buf = {};
@@ -717,6 +797,7 @@ static int galaxybook_platform_profile_probe(void *drvdata, unsigned long *choic
 		return performance_mode_acpi_set(galaxybook, perfmodes[PLATFORM_PROFILE_BALANCED]);
 
 	return 0;
+	}
 }
 
 static const struct platform_profile_ops galaxybook_platform_profile_ops = {
@@ -729,18 +810,25 @@ static int galaxybook_platform_profile_init(struct samsung_galaxybook *galaxyboo
 {
 	struct device *platform_profile_dev;
 	u8 performance_mode;
+	bool beast;
 	int err;
 
 	err = performance_mode_acpi_get(galaxybook, &performance_mode);
 	if (err) {
-		dev_dbg(&galaxybook->platform->dev,
-			"failed to get initial performance mode, error %d\n", err);
-		return GB_NOT_SUPPORTED;
+		/* Odyssey: the Galaxy Book GUID does not answer, try GAME */
+		err = odyssey_beast_acpi_get(galaxybook, &beast);
+		if (err) {
+			dev_dbg(&galaxybook->platform->dev,
+				"failed to get initial performance mode, error %d\n", err);
+			return GB_NOT_SUPPORTED;
+		}
+		galaxybook->odyssey_beast = true;
 	}
 
 	platform_profile_dev = devm_platform_profile_register(&galaxybook->platform->dev,
 							      DRIVER_NAME, galaxybook,
 							      &galaxybook_platform_profile_ops);
+	galaxybook->ppdev = platform_profile_dev;
 
 	return PTR_ERR_OR_ZERO(platform_profile_dev);
 }
@@ -1258,6 +1346,17 @@ static void galaxybook_acpi_notify(acpi_handle handle, u32 event, void *data)
 	case GB_ACPI_NOTIFY_BATTERY_STATE_CHANGED:
 	case GB_ACPI_NOTIFY_DEVICE_ON_TABLE:
 	case GB_ACPI_NOTIFY_DEVICE_OFF_TABLE:
+		break;
+	case GB_ACPI_NOTIFY_ODYSSEY_BEAST:
+		if (galaxybook->has_performance_mode && galaxybook->odyssey_beast &&
+		    galaxybook->ppdev) {
+			bool beast;
+
+			if (!odyssey_beast_acpi_get(galaxybook, &beast)) {
+				odyssey_beast_acpi_set(galaxybook, !beast);
+				platform_profile_notify(galaxybook->ppdev);
+			}
+		}
 		break;
 	case GB_ACPI_NOTIFY_HOTKEY_PERFORMANCE_MODE:
 		if (galaxybook->has_performance_mode)
